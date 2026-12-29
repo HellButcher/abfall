@@ -5,20 +5,19 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Concurrent tri-color tracing garbage collector for Rust with incremental and concurrent mark-sweep"
 readme = "README.md"
-homepage = "https://github.com/HellButcher/abfall"
 repository = "https://github.com/HellButcher/abfall"
 documentation = "https://docs.rs/abfall"
 keywords = ["garbage-collector","gc","concurrency","memory","tri-color"]
 categories = ["memory-management","concurrency"]
-rust-version = "1.90"
+rust-version = "1.95"
 
 [dependencies]
-parking_lot = "0.12.5"
+parking_lot = "0.13"
 
 [dev-dependencies]
 criterion = "0.8"
-dumpster = "2.1.0"
-dumpster_derive = "2.0.0"
+dumpster = "2.1"
+dumpster_derive = "2.0"
 
 [[bench]]
 name = "gc_bench"
