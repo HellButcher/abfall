@@ -6,14 +6,15 @@
 use crate::gc_box::{GcBox, GcHeader};
 use crate::ptr::GcRoot;
 use crate::trace::{Trace, Tracer};
+use core::ptr::NonNull;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Send-safe wrapper for raw pointer queue
-struct GrayQueue(Vec<*const GcHeader>);
+struct GrayQueue(Vec<NonNull<GcHeader>>);
 
 unsafe impl Send for GrayQueue {}
 unsafe impl Sync for GrayQueue {}
@@ -24,62 +25,64 @@ impl GrayQueue {
     }
 }
 
-struct StartStopJoinHandle {
-    mutex: parking_lot::Mutex<(usize, Option<JoinHandle<()>>)>,
+struct StopState {
+    mutex: parking_lot::Mutex<(usize, bool)>,
     condvar: parking_lot::Condvar,
+}
+
+/// Handle to the background thread. The thread only shares the stop state
+/// (not the `Heap`), so dropping the last `Arc<Heap>` stops the thread.
+struct StartStopJoinHandle {
+    state: Arc<StopState>,
+    handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StartStopJoinHandle {
     fn new() -> Self {
         Self {
-            mutex: parking_lot::Mutex::new((0, None)),
-            condvar: parking_lot::Condvar::new(),
+            state: Arc::new(StopState {
+                mutex: parking_lot::Mutex::new((0, false)),
+                condvar: parking_lot::Condvar::new(),
+            }),
+            handle: parking_lot::Mutex::new(None),
         }
     }
 
     fn start(&self, f: impl FnOnce(StopCondition) + Send + 'static) -> bool {
-        let mut guard = self.mutex.lock();
-        if guard.1.is_some() {
+        let mut handle = self.handle.lock();
+        if handle.is_some() {
             return false; // already started
         }
-        let counter = guard.0 + 1;
-        guard.0 = counter;
-        let c = StopCondition(counter);
-        guard.1 = Some(std::thread::spawn(move || f(c)));
+        let counter = {
+            let mut state = self.state.mutex.lock();
+            state.0 += 1;
+            state.1 = true;
+            state.0
+        };
+        let c = StopCondition(counter, Arc::clone(&self.state));
+        *handle = Some(std::thread::spawn(move || f(c)));
         true
     }
 
     fn stop(&self) -> bool {
-        let handle = {
-            let mut stopped = self.mutex.lock();
-            if let Some(handle) = stopped.1.take() {
-                self.condvar.notify_all();
-                handle
-            } else {
-                return false; // already stopped
-            }
+        let Some(handle) = self.handle.lock().take() else {
+            return false; // already stopped
         };
-        handle.join().unwrap();
+        {
+            let mut state = self.state.mutex.lock();
+            state.1 = false;
+            self.state.condvar.notify_all();
+        }
+        // The heap may be dropped from the background thread itself (when it
+        // held the last strong reference); it must not join itself.
+        if handle.thread().id() != std::thread::current().id() {
+            handle.join().unwrap();
+        }
         true
     }
 
-    fn wait_stopped(&self, c: StopCondition, timeout: Duration) -> bool {
-        let mut stopped = self.mutex.lock();
-        if stopped.1.is_none() || stopped.0 != c.0 {
-            return true; // already stopped
-        }
-        let result = self.condvar.wait_for(&mut stopped, timeout);
-        !result.timed_out()
-    }
-
-    fn is_stopped(&self, c: StopCondition) -> bool {
-        let stopped = self.mutex.lock();
-        stopped.1.is_none() || stopped.0 != c.0
-    }
-
     fn is_started(&self) -> bool {
-        let stopped = self.mutex.lock();
-        stopped.1.is_some()
+        self.handle.lock().is_some()
     }
 }
 
@@ -89,8 +92,27 @@ impl Drop for StartStopJoinHandle {
     }
 }
 
-#[derive(Copy, Clone)]
-struct StopCondition(usize);
+struct StopCondition(usize, Arc<StopState>);
+
+impl StopCondition {
+    fn is_stopped_locked(&self, state: &(usize, bool)) -> bool {
+        !state.1 || state.0 != self.0
+    }
+
+    /// Waits up to `timeout`; returns true if a stop was requested.
+    fn wait_stopped(&self, timeout: Duration) -> bool {
+        let mut state = self.1.mutex.lock();
+        if self.is_stopped_locked(&state) {
+            return true;
+        }
+        let _ = self.1.condvar.wait_for(&mut state, timeout);
+        self.is_stopped_locked(&state)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_stopped_locked(&self.1.mutex.lock())
+    }
+}
 
 /// GC phase states
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +148,8 @@ pub struct Heap {
     options: GcOptions,
     /// Total bytes currently allocated
     bytes_allocated: AtomicUsize,
+    /// Total number of objects currently allocated
+    allocation_count: AtomicUsize,
     /// Current collection threshold in bytes
     current_threshold: AtomicUsize,
     /// Gray queue for incremental marking
@@ -265,6 +289,7 @@ impl Heap {
             head: AtomicPtr::new(null_mut()),
             options,
             bytes_allocated: AtomicUsize::new(0),
+            allocation_count: AtomicUsize::new(0),
             current_threshold,
             gray_queue: parking_lot::Mutex::new(GrayQueue::new()),
             phase: AtomicU8::new(GcPhase::Idle as u8),
@@ -277,25 +302,23 @@ impl Heap {
         heap
     }
 
-    pub fn allocate<T: Trace>(&self, data: T) -> GcRoot<T> {
+    pub fn allocate<T: Trace + 'static>(&self, data: T) -> GcRoot<T> {
         // Mutator assist: help with marking if enabled
         if self.options.assist_work_budget > 0 && self.check_is_marking_and_increment_busy() {
             self.do_mark_incremental(self.options.assist_work_budget);
             self.decrement_busy_marking();
         }
 
-        let ptr = GcBox::new(data);
-        let size = unsafe { (*ptr.as_ptr()).header.vtable.layout.size() };
-
-        // Insert at head of linked list atomically
-        let header_ptr = unsafe { &(*ptr.as_ptr()).header as *const GcHeader as *mut GcHeader };
+        let ptr = Box::into_non_null(Box::new(GcBox::new(data)));
+        let header = unsafe { &ptr.as_ref().header };
+        let header_ptr = unsafe { &raw mut (*ptr.as_ptr()).header };
+        
+        let size = header.vtable.layout.size();
 
         loop {
             let current_head = self.head.load(Ordering::Acquire);
-            unsafe {
-                (*header_ptr).next.store(current_head, Ordering::Relaxed);
-            }
-
+            // Insert at head of linked list atomically
+            header.next.store(current_head, Ordering::Relaxed);
             if self
                 .head
                 .compare_exchange(
@@ -311,6 +334,7 @@ impl Heap {
         }
 
         self.bytes_allocated.fetch_add(size, Ordering::Relaxed);
+        self.allocation_count.fetch_add(1, Ordering::Relaxed);
 
         // Return as GcRoot (already rooted with root_count = 1)
         unsafe { GcRoot::new_from_nonnull(ptr) }
@@ -401,13 +425,13 @@ impl Heap {
         }
 
         {
-            let tracer = Tracer::new();
+            let mut tracer = Tracer::new();
 
             // STW pause: scan roots
-            self.do_mark_roots(&tracer);
+            self.do_mark_roots(&mut tracer);
 
             // Concurrent marking
-            self.do_mark_work_full(&tracer);
+            self.do_mark_work_full(&mut tracer);
         }
         true
     }
@@ -422,13 +446,13 @@ impl Heap {
     /// Steal work from the shared gray queue into a tracer
     ///
     /// Returns true if work was stolen, false if queue is empty
-    fn steal_work(&self, tracer: &Tracer, max_items: usize) -> bool {
+    fn steal_work(&self, tracer: &mut Tracer, max_items: usize) -> bool {
         let mut gray_queue = self.gray_queue.lock();
         tracer.steal_from(max_items, &mut gray_queue.0)
     }
 
     /// Merge tracer's local work back to the shared gray queue
-    pub(crate) fn merge_work(&self, tracer: &Tracer) {
+    pub(crate) fn merge_work(&self, tracer: &mut Tracer) {
         let mut gray_queue = self.gray_queue.lock();
         tracer.append_to(&mut gray_queue.0);
     }
@@ -436,7 +460,7 @@ impl Heap {
     /// Process marking work using a tracer
     ///
     /// Steals work, processes it locally, then merges new work back
-    fn do_mark_with_tracer(&self, tracer: &Tracer, work_budget: usize) -> usize {
+    fn do_mark_with_tracer(&self, tracer: &mut Tracer, work_budget: usize) -> usize {
         let mut work_done = 0;
 
         while work_done < work_budget {
@@ -454,11 +478,11 @@ impl Heap {
             };
 
             // Process one object
+            let header: &GcHeader = unsafe { ptr.as_ref() };
             unsafe {
-                let header = &*ptr;
                 (header.vtable.trace)(ptr, tracer);
-                header.color.mark_black();
             }
+            header.color.mark_black();
 
             work_done += 1;
         }
@@ -475,8 +499,8 @@ impl Heap {
     ///
     /// Returns true if marking is complete, false if more work remains
     fn do_mark_incremental(&self, work_budget: usize) -> bool {
-        let tracer = Tracer::new();
-        let work_done = self.do_mark_with_tracer(&tracer, work_budget);
+        let mut tracer = Tracer::new();
+        let work_done = self.do_mark_with_tracer(&mut tracer, work_budget);
 
         // If we did no work, marking is complete
         work_done == 0
@@ -491,7 +515,7 @@ impl Heap {
         }
     }
 
-    fn do_mark_work_full(&self, tracer: &Tracer) {
+    fn do_mark_work_full(&self, tracer: &mut Tracer) {
         // Process until all work is complete
         while self.do_mark_with_tracer(tracer, self.options.incremental_work_budget) > 0
             || self.yield_once_if_marking_busy()
@@ -500,17 +524,16 @@ impl Heap {
         }
     }
 
-    fn do_mark_roots(&self, tracer: &Tracer) {
+    fn do_mark_roots(&self, tracer: &mut Tracer) {
         // Walk the linked list to find roots
-        let mut current = self.head.load(Ordering::Acquire);
-        while !current.is_null() {
-            unsafe {
-                let header = &*current;
-                if header.is_root() {
-                    tracer.mark_header(header);
-                }
-                current = header.next.load(Ordering::Acquire);
+        let mut current_ptr = self.head.load(Ordering::Acquire);
+        while let Some(current) = NonNull::new(current_ptr) {
+            let header: &GcHeader = unsafe { current.as_ref() };
+            let next_ptr: *mut GcHeader = header.next.load(Ordering::Acquire);
+            if header.is_root() {
+                unsafe { tracer.mark_header(current) };
             }
+            current_ptr = next_ptr;
         }
 
         // Merge roots into shared gray queue
@@ -520,42 +543,67 @@ impl Heap {
     fn do_sweep(&self) -> usize {
         self.start_sweeping();
 
-        let mut freed = 0;
+        let mut bytes_freed = 0;
+        let mut num_freed = 0;
 
-        unsafe {
-            let mut current = self.head.load(Ordering::Acquire);
-            let mut prev_next: *const AtomicPtr<GcHeader> = &self.head;
+        let mut current_ptr: *mut GcHeader = self.head.load(Ordering::Acquire);
+        let mut prev_next: &AtomicPtr<GcHeader> = &self.head;
 
-            while !current.is_null() {
-                let header = &*current;
-                let next = header.next.load(Ordering::Acquire);
+        while let Some(current) = NonNull::new(current_ptr) {
+            let header: &GcHeader = unsafe { current.as_ref() };
+            let next_ptr: *mut GcHeader = header.next.load(Ordering::Acquire);
 
-                // Check if object should be collected
-                if header.is_white() {
-                    // Remove from list by updating previous node's next pointer
-                    (*prev_next).store(next, Ordering::Release);
-
-                    // Get size from vtable and call drop function
-                    let size = header.vtable.layout.size();
-                    (header.vtable.drop)(current); // Proper Drop via Box::from_raw!
-                    freed += size;
-
-                    // Move to next, keeping same prev
-                    current = next;
-                } else {
-                    // Reset color for next cycle
-                    header.color.reset_white();
-
-                    // Move both forward
-                    prev_next = &header.next;
-                    current = next;
+            // Check if object should be collected
+            if header.is_white() {
+                // Remove from list by updating previous node's next pointer.
+                // Allocators concurrently push onto `head`, so unlinking from
+                // the head must CAS; on failure, new nodes were pushed in front
+                // of `current` and its predecessor is found among them.
+                if !core::ptr::eq(prev_next, &self.head) {
+                    prev_next.store(next_ptr, Ordering::Release);
+                } else if self
+                    .head
+                    .compare_exchange(current_ptr, next_ptr, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    let mut p = self.head.load(Ordering::Acquire);
+                    loop {
+                        // SAFETY: only the sweeper frees nodes, so all nodes in front of `current` are alive
+                        let h: &GcHeader = unsafe { &*p };
+                        let n = h.next.load(Ordering::Acquire);
+                        if n == current_ptr {
+                            prev_next = &h.next;
+                            break;
+                        }
+                        p = n;
+                    }
+                    prev_next.store(next_ptr, Ordering::Release);
                 }
+
+                // Get size from vtable and call drop function
+                let size = header.vtable.layout.size();
+                unsafe {
+                    (header.vtable.drop)(current); // Proper Drop via Box::from_raw!
+                }
+                bytes_freed += size;
+                num_freed += 1;
+
+                // keeping same prev
+            } else {
+                // Reset color for next cycle
+                header.color.reset_white();
+
+                // Move both forward
+                prev_next = &header.next;
             }
+            current_ptr = next_ptr;
         }
 
-        let allocated = self.bytes_allocated.fetch_sub(freed, Ordering::Relaxed) - freed;
-        self.finish_gc();
-        allocated
+        let bytes_allocated = self.bytes_allocated.fetch_sub(bytes_freed, Ordering::Relaxed) - bytes_freed;
+        self.allocation_count.fetch_sub(num_freed, Ordering::Relaxed);
+        // The phase is reset by `sweep_and_finish`; resetting it here as well
+        // would let a second collector start before this cycle has finished.
+        bytes_allocated
     }
 
     pub fn bytes_allocated(&self) -> usize {
@@ -563,17 +611,7 @@ impl Heap {
     }
 
     pub fn allocation_count(&self) -> usize {
-        let mut count = 0;
-        let mut current = self.head.load(Ordering::Acquire);
-
-        while !current.is_null() {
-            count += 1;
-            unsafe {
-                current = (*current).next.load(Ordering::Acquire);
-            }
-        }
-
-        count
+        self.allocation_count.load(Ordering::Relaxed)
     }
 
     pub fn start_background_collection(self: &Arc<Self>) -> bool {
@@ -581,9 +619,10 @@ impl Heap {
             return false;
         }
 
-        let heap_clone = Arc::clone(self);
+        let heap_weak = Arc::downgrade(self);
+        let interval = self.options.collection_interval;
         self.bg_thread.start(move |c| {
-            background_gc_thread(heap_clone, c);
+            background_gc_thread(heap_weak, interval, c);
         })
     }
 
@@ -594,40 +633,45 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let mut current = self.head.load(Ordering::Acquire);
+        let mut current_ptr = self.head.load(Ordering::Acquire);
 
-        while !current.is_null() {
+        while let Some(current) = NonNull::new(current_ptr) {
+            let header: &GcHeader = unsafe { current.as_ref() };
+            let next_ptr: *mut GcHeader = header.next.load(Ordering::Acquire);
+
+            // Use vtable drop for proper Drop semantics
             unsafe {
-                let header = &*current;
-                let next = header.next.load(Ordering::Acquire);
-
-                // Use vtable drop for proper Drop semantics
                 (header.vtable.drop)(current);
-
-                current = next;
             }
+
+            current_ptr = next_ptr;
         }
     }
 }
 
 /// Background GC thread that performs incremental marking and sweeping
-fn background_gc_thread(heap: Arc<Heap>, c: StopCondition) {
-    let tracer = Tracer::new();
-    while !heap.options.collection_interval.is_zero()
-        && !heap
-            .bg_thread
-            .wait_stopped(c, heap.options.collection_interval)
-    {
+fn background_gc_thread(heap: Weak<Heap>, interval: Duration, c: StopCondition) {
+    let mut tracer = Tracer::new();
+    while !interval.is_zero() && !c.wait_stopped(interval) {
+        let Some(heap) = heap.upgrade() else {
+            return;
+        };
         // Check if we should start a collection
         if heap.should_collect() && heap.try_start_marking() {
             // STW pause: scan roots
-            heap.do_mark_roots(&tracer);
+            heap.do_mark_roots(&mut tracer);
 
             // Incremental marking phase
+            let mut stopped = false;
             loop {
-                if heap.bg_thread.is_stopped(c) {
-                    heap.finish_gc();
-                    return;
+                if c.is_stopped() {
+                    // Complete the cycle instead of abandoning it: an aborted
+                    // cycle would leave gray/black objects and stale entries
+                    // in the gray queue that a later cycle could trace after
+                    // they were freed.
+                    heap.do_mark_work_full(&mut tracer);
+                    stopped = true;
+                    break;
                 }
 
                 let marking_complete =
@@ -644,6 +688,42 @@ fn background_gc_thread(heap: Arc<Heap>, c: StopCondition) {
 
             // Sweeping phase and finish
             heap.sweep_and_finish();
+            if stopped {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_background_gc_completes_cycle() {
+        // Probabilistic: stops the background thread while it is likely in the
+        // middle of incremental marking (budget 1 makes marking slow).
+        const N: usize = if cfg!(miri) { 50 } else { 2000 };
+        let heap = Heap::with_options(GcOptions {
+            collection_interval: Duration::from_millis(1),
+            incremental_work_budget: 1,
+            min_threshold_bytes: 1,
+            ..GcOptions::DEFAULT
+        });
+        let roots: Vec<_> = (0..N).map(|i| heap.allocate(vec![i; 4])).collect();
+        for round in 0..20 {
+            // Garbage pushes the heap over the threshold so a new cycle starts
+            for i in 0..N {
+                drop(heap.allocate(i));
+            }
+            heap.start_background_collection();
+            std::thread::sleep(Duration::from_micros(1000 + 100 * round));
+            heap.stop_background_collection();
+            assert_eq!(GcPhase::from(heap.phase.load(Ordering::Acquire)), GcPhase::Idle);
+            assert!(heap.gray_queue.lock().0.is_empty(), "stale gray queue entries");
+        }
+        for (i, r) in roots.iter().enumerate() {
+            assert_eq!(r[0], i);
         }
     }
 }

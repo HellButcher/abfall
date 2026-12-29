@@ -49,8 +49,9 @@ impl<T: Trace + Copy> GcCell<T> {
             with_current_context(|ctx| {
                 if ctx.heap.check_is_marking_and_increment_busy() {
                     // Trace new value to shade it gray
-                    new_ref.trace(&ctx.local_gray);
-                    ctx.heap.merge_work(&ctx.local_gray);
+                    let mut local_gray = ctx.local_gray.borrow_mut();
+                    new_ref.trace(&mut local_gray);
+                    ctx.heap.merge_work(&mut local_gray);
                     ctx.heap.decrement_busy_marking();
                 }
             });
@@ -66,7 +67,7 @@ impl<T> std::fmt::Debug for GcCell<T> {
 }
 
 unsafe impl<T: Trace> Trace for GcCell<T> {
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         unsafe {
             (*self.value.get()).trace(tracer);
         }
@@ -110,7 +111,7 @@ mod tests {
         ctx.heap().try_mark_full();
 
         assert!(
-            unsafe { &*value2_unrooted.header_ptr() }.is_white(),
+            unsafe { value2_unrooted.header_nonnull().as_ref() }.is_white(),
             "Value2 should still be white here"
         );
 
@@ -118,7 +119,7 @@ mod tests {
         cell_ptr.set(value2_unrooted);
 
         assert!(
-            !unsafe { &*value2_unrooted.header_ptr() }.is_white(),
+            !unsafe { value2_unrooted.header_nonnull().as_ref() }.is_white(),
             "Value2 is now gray after write barrier"
         );
 

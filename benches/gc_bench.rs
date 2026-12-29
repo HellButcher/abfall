@@ -8,7 +8,7 @@ struct Node {
     next: Option<GcPtr<Node>>,
 }
 unsafe impl Trace for Node {
-    fn trace(&self, t: &Tracer) {
+    fn trace(&self, t: &mut Tracer) {
         if let Some(n) = &self.next {
             t.mark(n);
         }

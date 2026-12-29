@@ -6,6 +6,8 @@
 use crate::Tracer;
 use crate::heap::{GcOptions, Heap};
 use crate::trace::Trace;
+use core::cell::RefCell;
+use core::ptr::NonNull;
 use std::cell::Cell;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -13,46 +15,43 @@ use std::ptr;
 use std::sync::Arc;
 
 thread_local! {
-    static CURRENT_CTX: Cell<*const GcContextInner> = const { Cell::new(ptr::null()) };
+    static CURRENT_CTX: Cell<*mut GcContextInner> = const { Cell::new(ptr::null_mut()) };
 }
 
 /// Set the current thread-local heap
-fn set_current_context(ctx: &Pin<Box<GcContextInner>>) {
-    let target_ptr: *const GcContextInner = ctx.as_ref().get_ref();
+fn set_current_context(ptr: NonNull<GcContextInner>) {
     CURRENT_CTX.with(|tls| {
         if !tls.get().is_null() {
             panic!("A GcContext is already set for this thread");
         }
-        tls.set(target_ptr);
+        tls.set(ptr.as_ptr());
     });
 }
 
-fn reset_current_context(ctx: &Pin<Box<GcContextInner>>) {
-    let target_ptr: *const GcContextInner = ctx.as_ref().get_ref();
+fn reset_current_context(ptr: NonNull<GcContextInner>) {
     CURRENT_CTX.with(|tls| {
-        if tls.get().addr() == target_ptr.addr() {
-            tls.set(ptr::null());
+        if tls.get().addr() == ptr.as_ptr().addr() {
+            tls.set(ptr::null_mut());
         }
     });
 }
 
 pub(crate) fn with_current_context(f: impl FnOnce(&GcContextInner)) -> bool {
     CURRENT_CTX.with(|tls| {
-        let ctx_ptr = tls.get();
-        if ctx_ptr.is_null() {
-            false
-        } else {
+        if let Some(ctx) = NonNull::new(tls.get()) {
             // SAFETY: ctx_ptr is valid as long as the GcContext is alive
-            let ctx = unsafe { &*ctx_ptr };
+            let ctx = unsafe { ctx.as_ref() };
             f(ctx);
             true
+        } else {
+            false
         }
     })
 }
 
 pub(crate) struct GcContextInner {
     pub heap: Arc<Heap>,
-    pub local_gray: Tracer,
+    pub local_gray: RefCell<Tracer>,
     _marker: std::marker::PhantomData<*const ()>, // Makes GcContext !Send + !Sync
 }
 
@@ -74,7 +73,7 @@ pub(crate) struct GcContextInner {
 /// let value = ctx.allocate(42);
 /// // ctx is dropped here, clearing thread-local context
 /// ```
-pub struct GcContext(Pin<Box<GcContextInner>>);
+pub struct GcContext(NonNull<GcContextInner>);
 
 impl Default for GcContext {
     fn default() -> Self {
@@ -135,13 +134,17 @@ impl GcContext {
     /// let result = handle.join().unwrap();
     /// ```
     pub fn with_heap(heap: Arc<Heap>) -> Self {
-        let inner = Box::pin(GcContextInner {
+        Self::make_current(Box::pin(GcContextInner {
             heap,
-            local_gray: Tracer::new(),
+            local_gray: RefCell::new(Tracer::new()),
             _marker: std::marker::PhantomData,
-        });
-        set_current_context(&inner);
-        GcContext(inner)
+        }))
+    }
+
+    fn make_current(pinned: Pin<Box<GcContextInner>>) -> Self {
+        let r = Self(Box::into_non_null(Pin::into_inner(pinned)));
+        set_current_context(r.0);
+        r
     }
 
     /// Allocate an object on the GC heap
@@ -160,20 +163,22 @@ impl GcContext {
     /// let text = ctx.allocate("Hello");
     /// assert_eq!(*number, 42);
     /// ```
-    pub fn allocate<T: Trace>(&self, data: T) -> crate::GcRoot<T> {
-        self.0.heap.allocate(data)
+    pub fn allocate<T: Trace + 'static>(&self, data: T) -> crate::GcRoot<T> {
+        self.heap().allocate(data)
     }
 
     /// Get reference to the underlying heap (for advanced use)
     pub fn heap(&self) -> &Arc<Heap> {
-        &self.0.heap
+        &unsafe { self.0.as_ref() }.heap
     }
 }
 
 impl Drop for GcContext {
     fn drop(&mut self) {
         // Clear thread-local heap when context is dropped
-        reset_current_context(&self.0);
+        reset_current_context(self.0);
+        let boxed = unsafe { Box::from_non_null(self.0) };
+        drop(boxed);
     }
 }
 
@@ -182,6 +187,6 @@ impl Deref for GcContext {
 
     #[inline]
     fn deref(&self) -> &Arc<Heap> {
-        &self.0.heap
+        self.heap()
     }
 }

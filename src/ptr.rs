@@ -59,13 +59,25 @@ impl<T: ?Sized> GcPtr<T> {
     /// from some root.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
-        unsafe { &self.0.as_ref().data as *const T }
+        unsafe { &raw const (*self.0.as_ptr()).data }
     }
 
-    /// Get the header pointer for this object (internal use)
+    /// Get a NonNull pointer to the managed object
+    ///
+    /// # Safety
+    ///
+    /// The returned pointer is only valid as long as the object is reachable
+    /// from some root.
     #[inline]
-    pub(crate) fn header_ptr(&self) -> *const GcHeader {
-        unsafe { &self.0.as_ref().header as *const GcHeader }
+    pub fn as_non_null(&self) -> NonNull<T> {
+        unsafe { NonNull::new_unchecked(&raw mut (*self.0.as_ptr()).data) }
+    }
+
+    /// Header pointer that keeps provenance for the whole `GcBox`
+    #[inline]
+    pub(crate) fn header_nonnull(&self) -> NonNull<GcHeader> {
+        // SAFETY: field projection on a valid pointer; no reference is created
+        unsafe { NonNull::new_unchecked(&raw mut (*self.0.as_ptr()).header) }
     }
 }
 
@@ -76,8 +88,9 @@ impl<T: ?Sized> Clone for GcPtr<T> {
     }
 }
 
-unsafe impl<T: Send> Send for GcPtr<T> {}
-unsafe impl<T: Sync> Sync for GcPtr<T> {}
+// Shared-ownership pointers (like `Arc`): sending one shares `T` across threads.
+unsafe impl<T: Send + Sync> Send for GcPtr<T> {}
+unsafe impl<T: Send + Sync> Sync for GcPtr<T> {}
 
 /// Rooted pointer to a GC-managed object
 ///
@@ -140,12 +153,12 @@ impl<T: ?Sized> Drop for GcRoot<T> {
     }
 }
 
-unsafe impl<T: Send> Send for GcRoot<T> {}
-unsafe impl<T: Sync> Sync for GcRoot<T> {}
+unsafe impl<T: Send + Sync> Send for GcRoot<T> {}
+unsafe impl<T: Send + Sync> Sync for GcRoot<T> {}
 
 // GcPtr implements Trace - it marks itself as reachable
 unsafe impl<T: Trace> Trace for GcPtr<T> {
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         tracer.mark(self);
     }
 }

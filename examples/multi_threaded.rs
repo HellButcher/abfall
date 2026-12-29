@@ -6,6 +6,9 @@
 //! 3. Each worker thread sets up its own thread-local context pointing to the shared heap
 //! 4. All threads allocate and mutate GC objects concurrently
 //! 5. The GC runs concurrently with allocations
+//!
+//! `GcCell` is not `Sync`, so GC objects containing one cannot be shared between
+//! threads. Each worker therefore links its nodes to its own root node.
 
 use abfall::{GcCell, GcContext, GcPtr, Trace, Tracer};
 use std::sync::{Arc, Barrier};
@@ -21,7 +24,7 @@ struct Node {
 }
 
 unsafe impl Trace for Node {
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         self.next.trace(tracer);
     }
 }
@@ -36,14 +39,6 @@ fn main() {
     // Get a reference to the heap to share with threads
     let heap = ctx.heap().clone();
 
-    // Allocate a shared root node
-    let root = ctx.allocate(Node {
-        id: 0,
-        value: 0,
-        next: GcCell::new(None),
-    });
-    println!("Created root node (id=0)\n");
-
     // Number of worker threads
     const NUM_THREADS: usize = 4;
     const ITERATIONS: usize = 100;
@@ -55,12 +50,18 @@ fn main() {
     let handles: Vec<_> = (0..NUM_THREADS)
         .map(|thread_id| {
             let heap = heap.clone();
-            let root = root.clone();
             let barrier = barrier.clone();
 
             thread::spawn(move || {
                 // Set up thread-local GC context with shared heap
                 let ctx = GcContext::with_heap(heap);
+
+                // Thread-local root node of this thread's linked list
+                let root = ctx.allocate(Node {
+                    id: thread_id * 1000,
+                    value: 0,
+                    next: GcCell::new(None),
+                });
 
                 println!("Thread {} ready", thread_id);
                 barrier.wait();
@@ -76,7 +77,7 @@ fn main() {
                         next: GcCell::new(None),
                     });
 
-                    // Occasionally link to root (creates cross-thread references)
+                    // Occasionally link to root (keeps the node reachable after `nodes` is dropped)
                     if i % 10 == 0 {
                         let current_next = root.next.get();
                         root.next.set(Some(node.as_ptr()));
@@ -105,7 +106,21 @@ fn main() {
                 barrier.wait();
 
                 drop(nodes); // Drop local references to allow collection
-                root.next.set(None); // Clear root links
+                ctx.collect();
+
+                // Traverse from root to count nodes that are still reachable
+                let mut reachable = 0;
+                let mut current = root.next.get();
+                while let Some(node_ptr) = current {
+                    // Root the pointer to access fields
+                    let node = unsafe { node_ptr.root() };
+                    reachable += 1;
+                    current = node.next.get();
+                }
+                println!(
+                    "Thread {} reachable nodes from its root: {}",
+                    thread_id, reachable
+                );
             })
         })
         .collect();
@@ -184,23 +199,5 @@ fn main() {
     println!("  Allocations: {}", ctx.heap().allocation_count());
     println!("  Bytes allocated: {}", ctx.heap().bytes_allocated());
 
-    // Traverse from root to count reachable nodes
-    let mut reachable = 0;
-    let mut current = root.next.get();
-    let mut visited = std::collections::HashSet::new();
-
-    while let Some(node_ptr) = current {
-        // Root the pointer to access fields
-        let node = unsafe { node_ptr.root() };
-        let node_id = node.id;
-        if visited.contains(&node_id) {
-            break; // Cycle detected
-        }
-        visited.insert(node_id);
-        reachable += 1;
-        current = node.next.get();
-    }
-
-    println!("\nReachable nodes from root: {}", reachable);
     println!("\n=== Example Complete ===");
 }

@@ -5,8 +5,8 @@
 //! mark reachable objects.
 
 use crate::gc_box::GcHeader;
+use core::ptr::NonNull;
 use std::{
-    cell::UnsafeCell,
     collections::{BTreeSet, HashSet, VecDeque},
     convert::Infallible,
 };
@@ -16,27 +16,27 @@ use std::{
 /// Used during the mark phase to traverse the object graph.
 /// Each thread can have its own tracer that accumulates gray objects,
 /// which are then merged back to the shared gray queue.
-pub struct Tracer(UnsafeCell<Vec<*const GcHeader>>);
+pub struct Tracer(Vec<NonNull<GcHeader>>);
 
 impl Tracer {
     /// Create a new tracer without heap reference (for internal GC use)
     pub(crate) fn new() -> Self {
-        Self(UnsafeCell::new(Vec::new()))
+        Self(Vec::new())
     }
     /// Append this tracer's accumulated work to a destination
-    pub(crate) fn append_to(&self, dest: &mut Vec<*const GcHeader>) {
-        dest.append(unsafe { &mut *self.0.get() });
+    pub(crate) fn append_to(&mut self, dest: &mut Vec<NonNull<GcHeader>>) {
+        dest.append(&mut self.0);
     }
 
     /// Steal work from a list of gray objects
-    pub(crate) fn steal_from(&self, mut num_items: usize, src: &mut Vec<*const GcHeader>) -> bool {
+    pub(crate) fn steal_from(&mut self, mut num_items: usize, src: &mut Vec<NonNull<GcHeader>>) -> bool {
         if src.is_empty() || num_items == 0 {
             return false;
         }
         // move num_items from src to self
         while num_items > 0 {
             if let Some(item) = src.pop() {
-                unsafe { &mut *self.0.get() }.push(item);
+                self.0.push(item);
                 num_items -= 1;
             } else {
                 break;
@@ -46,34 +46,34 @@ impl Tracer {
     }
 
     /// Pop a gray object from local work queue
-    pub(crate) fn pop_work(&self) -> Option<*const GcHeader> {
-        unsafe { &mut *self.0.get() }.pop()
+    pub(crate) fn pop_work(&mut self) -> Option<NonNull<GcHeader>> {
+        self.0.pop()
     }
 
-    pub(crate) fn has_work(&self) -> bool {
-        !unsafe { &*self.0.get() }.is_empty()
+    pub(crate) fn has_work(&mut self) -> bool {
+        !self.0.is_empty()
     }
 
     /// Mark an object as reachable
     ///
     /// Adds the object to the gray queue for processing if it's currently white
-    pub fn mark<T: Trace>(&self, ptr: &crate::GcPtr<T>) {
-        let header_ptr = ptr.header_ptr();
-        unsafe {
-            let header = &*header_ptr;
-            if T::NO_TRACE {
-                // Immediately mark black if no tracing is needed
-                header.color.mark_black();
-            } else {
-                self.mark_header(header);
-            }
+    pub fn mark<T: Trace>(&mut self, ptr: &crate::GcPtr<T>) {
+        let header_ptr = ptr.header_nonnull();
+        if T::NO_TRACE {
+            // Immediately mark black if no tracing is needed
+            unsafe { header_ptr.as_ref() }.color.mark_black();
+        } else {
+            unsafe { self.mark_header(header_ptr) };
         }
     }
 
-    pub(crate) fn mark_header(&self, header: &GcHeader) {
-        if header.color.mark_white_to_gray() {
+    /// # Safety
+    /// `header` must point to the header of a live `GcBox` and carry provenance
+    /// for the whole box (it is later used to access the data during tracing).
+    pub(crate) unsafe fn mark_header(&mut self, header: NonNull<GcHeader>) {
+        if unsafe { header.as_ref() }.color.mark_white_to_gray() {
             // Enqueue for scanning
-            unsafe { &mut *self.0.get() }.push(header);
+            self.0.push(header);
         }
     }
 }
@@ -97,7 +97,7 @@ impl Tracer {
 /// }
 ///
 /// unsafe impl Trace for Node {
-///     fn trace(&self, tracer: &Tracer) {
+///     fn trace(&self, tracer: &mut Tracer) {
 ///         if let Some(ref next) = self.next {
 ///             tracer.mark(next);
 ///         }
@@ -108,7 +108,7 @@ pub unsafe trait Trace {
     const NO_TRACE: bool = false;
 
     /// Trace all GC pointers in this object
-    fn trace(&self, tracer: &Tracer);
+    fn trace(&self, tracer: &mut Tracer);
 }
 
 macro_rules! impl_no_trace {
@@ -116,7 +116,7 @@ macro_rules! impl_no_trace {
         $(
             unsafe impl$(<$($tt)*>)? Trace for $ty {
                 const NO_TRACE: bool = true;
-                fn trace(&self, _tracer: &Tracer) {
+                fn trace(&self, _tracer: &mut Tracer) {
                     // Nothing to trace
                 }
             }
@@ -153,7 +153,7 @@ macro_rules! impl_trace_deref {
         $(
             unsafe impl<$i: Trace> Trace for $ty {
                 const NO_TRACE: bool = $i::NO_TRACE;
-                fn trace(&self, tracer: &Tracer) {
+                fn trace(&self, tracer: &mut Tracer) {
                     $i::trace(self, tracer);
                 }
             }
@@ -172,7 +172,7 @@ macro_rules! impl_trace_iterable {
         $(
             unsafe impl<$i: Trace> Trace for $ty {
                 const NO_TRACE: bool = $i::NO_TRACE;
-                fn trace(&self, tracer: &Tracer) {
+                fn trace(&self, tracer: &mut Tracer) {
                     for item in self {
                         item.trace(tracer);
                     }
@@ -194,7 +194,7 @@ macro_rules! impl_trace_map {
         $(
             unsafe impl<$i: Trace,$j: Trace> Trace for $ty {
                 const NO_TRACE: bool = $i::NO_TRACE && $j::NO_TRACE;
-                fn trace(&self, tracer: &Tracer) {
+                fn trace(&self, tracer: &mut Tracer) {
                     for (k,v) in self.iter() {
                         k.trace(tracer);
                         v.trace(tracer);
@@ -212,7 +212,7 @@ impl_trace_map! {
 
 unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
     const NO_TRACE: bool = T::NO_TRACE && E::NO_TRACE;
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         match self {
             Ok(value) => value.trace(tracer),
             Err(err) => err.trace(tracer),
@@ -222,7 +222,7 @@ unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
 
 unsafe impl<T: Trace> Trace for Option<T> {
     const NO_TRACE: bool = T::NO_TRACE;
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         if let Some(value) = self {
             value.trace(tracer);
         }
@@ -230,7 +230,7 @@ unsafe impl<T: Trace> Trace for Option<T> {
 }
 unsafe impl<T: Trace, const N: usize> Trace for [T; N] {
     const NO_TRACE: bool = T::NO_TRACE;
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         for item in self {
             item.trace(tracer);
         }

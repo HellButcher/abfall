@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ struct Node {
 }
 
 unsafe impl Trace for Node {
-    fn trace(&self, tracer: &Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         if let Some(n) = &self.next {
             tracer.mark(n);
         }
@@ -134,35 +134,44 @@ fn concurrent_alloc_and_collect_no_race() {
 #[test]
 fn write_barrier_concurrent_mutation() {
     let ctx = GcContext::new();
-    // Create many unrooted values
-    let values: Vec<_> = (0..1000).map(|i| ctx.allocate(i).as_ptr()).collect();
-    let cell_root = ctx.allocate(GcCell::new(values[0]));
+    // Values stay rooted while the mutator threads store them into their cells
+    let roots: Vec<_> = (0..1000).map(|i| ctx.allocate(i)).collect();
+    let values: Vec<_> = roots.iter().map(|r| r.as_ptr()).collect();
     // Attempt to start a collection quickly by exceeding threshold
     for _ in 0..2000 {
         let _ = ctx.allocate([0u8; 16]);
     }
-    // Background GC may be marking now; mutate concurrently
+    // Background GC may be marking now; mutate concurrently.
+    // `GcCell` is not `Sync`, so every thread mutates its own cell.
     let heap = Arc::clone(ctx.heap());
+    let mutated = Arc::new(Barrier::new(5));
+    let collected = Arc::new(Barrier::new(5));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let heap_cl = Arc::clone(&heap);
-        let cell_ptr = cell_root.clone();
         let values_cl = values.clone();
+        let mutated = Arc::clone(&mutated);
+        let collected = Arc::clone(&collected);
         handles.push(thread::spawn(move || {
             let ctx = GcContext::with_heap(heap_cl);
+            let cell = ctx.allocate(GcCell::new(values_cl[0]));
             for v in values_cl {
-                cell_ptr.set(v);
+                cell.set(v);
             }
+            mutated.wait();
+            collected.wait();
+            // Only the cell kept the last stored value alive
+            let last = unsafe { cell.get().root() };
+            assert_eq!(*last, 999);
         }));
     }
+    mutated.wait();
+    drop(roots);
+    ctx.heap().force_collect();
+    collected.wait();
     for h in handles {
         h.join().unwrap();
     }
-    // Force completion
-    ctx.heap().force_collect();
-    // The final pointer stored should still be valid
-    let last = unsafe { cell_root.get().root() };
-    assert_eq!(*last, 999);
 }
 
 #[test]

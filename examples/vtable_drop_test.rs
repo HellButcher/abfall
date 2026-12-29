@@ -22,7 +22,7 @@ impl Drop for DropCounter {
 }
 
 unsafe impl Trace for DropCounter {
-    fn trace(&self, _tracer: &Tracer) {
+    fn trace(&self, _tracer: &mut Tracer) {
         // No GC pointers
     }
 }
@@ -47,7 +47,7 @@ fn main() {
         drop(obj3);
         println!("  Dropped 2 GcRoot references");
 
-        ctx.collect();
+        ctx.force_collect();
         println!(
             "  After GC: {} objects dropped",
             DROP_COUNT.load(Ordering::SeqCst)
@@ -83,7 +83,7 @@ fn main() {
     drop(s2);
     drop(s3);
 
-    ctx.collect();
+    ctx.force_collect();
     println!("  After GC: String objects properly deallocated");
     println!("  s1 still accessible: {}", *s1);
 
@@ -99,7 +99,7 @@ fn main() {
     println!("  v1: {:?}", *v1);
 
     drop(v2);
-    ctx.collect();
+    ctx.force_collect();
 
     println!("  After GC: Vec objects properly deallocated");
     println!("  v1 still accessible: {:?}", *v1);
