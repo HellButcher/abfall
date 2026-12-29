@@ -61,7 +61,7 @@ impl Tracer {
         let header_ptr = ptr.header_nonnull();
         if T::NO_TRACE {
             // Immediately mark black if no tracing is needed
-            unsafe { header_ptr.as_ref() }.color.mark_black();
+            unsafe { header_ptr.as_ref() }.state.mark_black();
         } else {
             unsafe { self.mark_header(header_ptr) };
         }
@@ -71,7 +71,7 @@ impl Tracer {
     /// `header` must point to the header of a live `GcBox` and carry provenance
     /// for the whole box (it is later used to access the data during tracing).
     pub(crate) unsafe fn mark_header(&mut self, header: NonNull<GcHeader>) {
-        if unsafe { header.as_ref() }.color.mark_white_to_gray() {
+        if unsafe { header.as_ref() }.state.mark_white_to_gray() {
             // Enqueue for scanning
             self.0.push(header);
         }
@@ -85,6 +85,10 @@ impl Tracer {
 /// Implementations must call `tracer.mark()` on all `GcPtr` fields.
 /// Failing to trace all GC pointers will result in premature collection
 /// and use-after-free bugs.
+///
+/// `trace` is called by the collector, possibly on another thread and
+/// concurrently with the thread owning the object. It must only read data
+/// that is not mutated concurrently (e.g. immutable fields and `GcCell`s).
 ///
 /// # Example
 ///

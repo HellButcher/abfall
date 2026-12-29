@@ -3,12 +3,12 @@
 //! This module defines the internal structure of garbage-collected objects,
 //! including the header, vtable, and container.
 
-use crate::color::{AtomicColor, Color};
+use crate::color::GcState;
 use crate::trace::{Trace, Tracer};
 use core::any::TypeId;
 use core::ptr::{NonNull, null_mut};
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::AtomicPtr;
 
 /// Type-erased virtual table for GC operations
 ///
@@ -81,10 +81,8 @@ impl GcVTable {
 /// This header is shared by all `GcBox<T>` instances and allows
 /// uniform handling of objects in the allocation list.
 pub struct GcHeader {
-    /// Current color in the tri-color marking algorithm
-    pub color: AtomicColor,
-    /// Reference count for root pointers (0 = not a root)
-    pub root_count: AtomicUsize,
+    /// Combined tri-color marking color and root count
+    pub state: GcState,
     /// Next pointer in the intrusive linked list
     pub next: AtomicPtr<GcHeader>,
     /// Static vtable reference for type-erased operations
@@ -92,35 +90,19 @@ pub struct GcHeader {
 }
 
 impl GcHeader {
-    // TODO: Combine `color` and `root_count` by using bit-patterns or avoid having a seperate `root_count` at all.
     #[inline]
     fn new(vtable: &'static GcVTable) -> Self {
         Self {
-            color: AtomicColor::new(Color::White),
-            root_count: AtomicUsize::new(1), // Start at 1 - already rooted! (allocation safety)
+            state: GcState::new_rooted(), // already rooted (allocation safety)
             next: AtomicPtr::new(null_mut()),
             vtable,
         }
     }
 
-    pub fn inc_root(&self) {
-        self.root_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn dec_root(&self) {
-        // Release: all prior accesses through this root must happen-before
-        // the sweeper (which observes the count with Acquire) frees the object.
-        self.root_count.fetch_sub(1, Ordering::Release);
-    }
-
-    pub fn is_root(&self) -> bool {
-        self.root_count.load(Ordering::Acquire) > 0
-    }
-
-    /// Check if the object is collectable after all reachable objects have been transitioned from white & gray to black:
-    /// (White and not a root)
+    /// Check if the object is collectable after marking: white and not a root
+    #[inline]
     pub fn is_white(&self) -> bool {
-        self.color.is_white() && !self.is_root()
+        self.state.is_white_unrooted()
     }
 }
 

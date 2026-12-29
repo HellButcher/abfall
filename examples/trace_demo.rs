@@ -58,7 +58,7 @@ fn main() {
     let mut current = Some(node1.as_ptr());
     while let Some(ptr) = current {
         // Root the pointer to access it
-        let node = unsafe { ptr.root() };
+        let node = unsafe { ptr.root(&ctx) };
         println!("  Node value: {}", node.value);
         current = node.next;
     }
@@ -76,7 +76,7 @@ fn main() {
     println!("\nVerifying list is still intact:");
     let mut current = Some(node1.as_ptr());
     while let Some(ptr) = current {
-        let node = unsafe { ptr.root() };
+        let node = unsafe { ptr.root(&ctx) };
         println!("  Node value: {}", node.value);
         current = node.next;
     }

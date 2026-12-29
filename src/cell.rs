@@ -19,8 +19,11 @@ use std::cell::UnsafeCell;
 ///
 /// # Write Barrier
 ///
-/// When a value is stored during marking, the cell traces the new
-/// value to ensure any GC pointers it contains are marked gray.
+/// When a value is stored during marking, the cell shades the old and the
+/// new value gray using the heap of the thread's current [`GcContext`](crate::GcContext).
+/// GC objects can only be accessed through a `GcRoot`, which requires that
+/// context to be alive on this thread. Without a current context, the cell
+/// is not part of any GC heap and behaves like a plain `Cell`.
 pub struct GcCell<T> {
     value: UnsafeCell<T>,
 }
@@ -39,22 +42,21 @@ impl<T: Trace + Copy> GcCell<T> {
 
     /// Set the contained value with write barrier
     ///
-    /// If marking is in progress, traces the new value to shade
-    /// any GC pointers gray, preventing premature collection.
+    /// If marking is in progress, the old value (deletion barrier) and the
+    /// new value (insertion barrier) are shaded gray, so neither the
+    /// overwritten nor the newly stored pointers can be lost by the
+    /// concurrent marker.
     pub fn set(&self, new_value: T) {
-        // Dijkstra write barrier: shade new pointer gray
-        // (To avoid race-conditions, we don't check is_marking here; overhead should be minimal)
-        unsafe {
-            let new_ref = &new_value;
+        if !T::NO_TRACE {
             with_current_context(|ctx| {
-                if ctx.heap.check_is_marking_and_increment_busy() {
-                    // Trace new value to shade it gray
-                    let mut local_gray = ctx.local_gray.borrow_mut();
-                    new_ref.trace(&mut local_gray);
-                    ctx.heap.merge_work(&mut local_gray);
-                    ctx.heap.decrement_busy_marking();
-                }
+                ctx.heap.shade_with(|tracer| {
+                    // SAFETY: GcCell is !Sync, only this thread writes the value
+                    unsafe { (*self.value.get()).trace(tracer) };
+                    new_value.trace(tracer);
+                });
             });
+        }
+        unsafe {
             *self.value.get() = new_value;
         }
     }
@@ -67,9 +69,15 @@ impl<T> std::fmt::Debug for GcCell<T> {
 }
 
 unsafe impl<T: Trace> Trace for GcCell<T> {
+    // Values without GC pointers are never read by the collector, so the
+    // collector cannot race with `set` on them.
+    const NO_TRACE: bool = T::NO_TRACE;
+
     fn trace(&self, tracer: &mut Tracer) {
-        unsafe {
-            (*self.value.get()).trace(tracer);
+        if !T::NO_TRACE {
+            unsafe {
+                (*self.value.get()).trace(tracer);
+            }
         }
     }
 }
@@ -89,11 +97,11 @@ mod tests {
         let value2 = ctx.allocate(20);
 
         let cell = GcCell::new(value1.as_ptr());
-        let retrieved = unsafe { cell.get().root() };
+        let retrieved = unsafe { cell.get().root(&ctx) };
         assert_eq!(*retrieved, 10);
 
         cell.set(value2.as_ptr());
-        let retrieved = unsafe { cell.get().root() };
+        let retrieved = unsafe { cell.get().root(&ctx) };
         assert_eq!(*retrieved, 20);
     }
 
@@ -107,8 +115,8 @@ mod tests {
 
         let old_allocated = ctx.heap().bytes_allocated();
 
-        // marking (partial marking step for test)
-        ctx.heap().try_mark_full();
+        // marking without terminating it (partial marking step for test)
+        ctx.heap().test_mark_without_finishing();
 
         assert!(
             unsafe { value2_unrooted.header_nonnull().as_ref() }.is_white(),
@@ -123,8 +131,8 @@ mod tests {
             "Value2 is now gray after write barrier"
         );
 
-        // Finish with sweeping
-        ctx.heap().sweep_and_finish();
+        // Finish marking and sweep
+        ctx.heap().test_finish_cycle();
 
         let new_allocated = ctx.heap().bytes_allocated();
         assert_eq!(

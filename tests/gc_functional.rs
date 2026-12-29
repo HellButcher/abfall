@@ -93,7 +93,7 @@ fn tracing_chain_keeps_all_nodes() {
         count += 1;
         if let Some(next_ptr) = cur.next {
             // cur derefs to &Node via GcRoot
-            cur = unsafe { next_ptr.root() }; // root next
+            cur = unsafe { next_ptr.root(&ctx) }; // root next
         } else {
             break;
         }
@@ -161,7 +161,7 @@ fn write_barrier_concurrent_mutation() {
             mutated.wait();
             collected.wait();
             // Only the cell kept the last stored value alive
-            let last = unsafe { cell.get().root() };
+            let last = unsafe { cell.get().root(&ctx) };
             assert_eq!(*last, 999);
         }));
     }

@@ -113,7 +113,7 @@ fn main() {
                 let mut current = root.next.get();
                 while let Some(node_ptr) = current {
                     // Root the pointer to access fields
-                    let node = unsafe { node_ptr.root() };
+                    let node = unsafe { node_ptr.root(&ctx) };
                     reachable += 1;
                     current = node.next.get();
                 }

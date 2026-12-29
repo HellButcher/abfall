@@ -13,15 +13,28 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Send-safe wrapper for raw pointer queue
-struct GrayQueue(Vec<NonNull<GcHeader>>);
+/// Shared gray queue
+///
+/// Marking may only terminate (Marking -> Sweeping) while holding this lock,
+/// when `items` is empty and no tracer holds work stolen from it
+/// (`holders == 0`). Mutator barriers shade objects only while holding this
+/// lock and after re-checking that marking is still in progress, so no
+/// object is shaded gray after marking has terminated.
+struct GrayQueue {
+    items: Vec<NonNull<GcHeader>>,
+    /// Number of tracers currently holding work stolen from `items`
+    holders: usize,
+}
 
 unsafe impl Send for GrayQueue {}
 unsafe impl Sync for GrayQueue {}
 
 impl GrayQueue {
     fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            items: Vec::new(),
+            holders: 0,
+        }
     }
 }
 
@@ -158,8 +171,6 @@ pub struct Heap {
     phase: AtomicU8,
     /// Background GC thread handle
     bg_thread: StartStopJoinHandle,
-    /// Number of Assist mutators or write-barriers active
-    n_busy_marking: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -294,7 +305,6 @@ impl Heap {
             gray_queue: parking_lot::Mutex::new(GrayQueue::new()),
             phase: AtomicU8::new(GcPhase::Idle as u8),
             bg_thread: StartStopJoinHandle::new(),
-            n_busy_marking: std::sync::atomic::AtomicUsize::new(0),
         });
 
         heap.start_background_collection();
@@ -302,11 +312,12 @@ impl Heap {
         heap
     }
 
-    pub fn allocate<T: Trace + 'static>(&self, data: T) -> GcRoot<T> {
+    /// Roots must only be created through a `GcContext` (see `GcRoot`), so this is
+    /// crate-private.
+    pub(crate) fn allocate<T: Trace + Send + 'static>(&self, data: T) -> GcRoot<'_, T> {
         // Mutator assist: help with marking if enabled
-        if self.options.assist_work_budget > 0 && self.check_is_marking_and_increment_busy() {
+        if self.options.assist_work_budget > 0 && self.is_marking() {
             self.do_mark_incremental(self.options.assist_work_budget);
-            self.decrement_busy_marking();
         }
 
         let ptr = Box::into_non_null(Box::new(GcBox::new(data)));
@@ -324,7 +335,9 @@ impl Heap {
                 .compare_exchange(
                     current_head,
                     header_ptr,
-                    Ordering::Release,
+                    // SeqCst: either the root scan sees the new (rooted) object,
+                    // or `is_marking` below sees the marking phase.
+                    Ordering::SeqCst,
                     Ordering::Acquire,
                 )
                 .is_ok()
@@ -336,8 +349,14 @@ impl Heap {
         self.bytes_allocated.fetch_add(size, Ordering::Relaxed);
         self.allocation_count.fetch_add(1, Ordering::Relaxed);
 
+        // Allocated during marking: shade it so that the pointers it was
+        // initialized with are traced.
+        if self.is_marking() {
+            unsafe { self.shade(NonNull::new_unchecked(header_ptr)) };
+        }
+
         // Return as GcRoot (already rooted with root_count = 1)
-        unsafe { GcRoot::new_from_nonnull(ptr) }
+        unsafe { GcRoot::new_from_nonnull(ptr, self) }
     }
 
     fn update_threshold(&self, live_bytes: usize) {
@@ -362,11 +381,17 @@ impl Heap {
         allocated > threshold
     }
 
+    /// Performs a full collection cycle and returns the bytes still allocated.
+    ///
+    /// If a cycle is already running (e.g. in the background thread), waits
+    /// for it to finish first: objects shaded during that cycle survive it,
+    /// so only a cycle started afterwards reclaims everything unreachable.
+    ///
+    /// Must not be called from a `Drop` impl of a GC object, which runs while
+    /// sweeping (it would wait for itself).
     pub fn force_collect(&self) -> usize {
-        if !self.try_mark_full() {
-            // Already marking or sweeping
-            // TODO: wait and start new cycle?
-            return self.bytes_allocated();
+        while !self.try_mark_full() {
+            std::thread::yield_now();
         }
 
         self.sweep_and_finish()
@@ -380,21 +405,64 @@ impl Heap {
 
     /// Check if GC is currently in marking phase
     pub fn is_marking(&self) -> bool {
-        GcPhase::from(self.phase.load(Ordering::Acquire)) == GcPhase::Marking
+        GcPhase::from(self.phase.load(Ordering::SeqCst)) == GcPhase::Marking
     }
 
-    pub fn check_is_marking_and_increment_busy(&self) -> bool {
-        self.n_busy_marking.fetch_add(1, Ordering::AcqRel);
-        if self.is_marking() {
-            true
-        } else {
-            self.n_busy_marking.fetch_sub(1, Ordering::AcqRel);
-            false
+    /// Write/root barrier: runs `f` to shade objects if marking is in progress.
+    ///
+    /// Objects marked by the tracer passed to `f` are added to the gray queue.
+    pub(crate) fn shade_with(&self, f: impl FnOnce(&mut Tracer)) {
+        if !self.is_marking() {
+            return;
+        }
+        let mut queue = self.gray_queue.lock();
+        // Re-check under the lock: marking cannot terminate while we hold it.
+        if !self.is_marking() {
+            return;
+        }
+        let mut tracer = Tracer::new();
+        f(&mut tracer);
+        tracer.append_to(&mut queue.items);
+    }
+
+    /// Shades a single object gray if marking is in progress.
+    ///
+    /// # Safety
+    /// `header` must point to the header of a `GcBox` that is alive at least
+    /// until marking terminates (e.g. it is rooted, or was rooted when
+    /// marking was observed) and carry provenance for the whole box.
+    pub(crate) unsafe fn shade(&self, header: NonNull<GcHeader>) {
+        // `header` may only be dereferenced while marking is in progress
+        // (holding the gray-queue lock), see `root_dropped`.
+        self.shade_with(|tracer| unsafe { tracer.mark_header(header) });
+    }
+
+    /// Root barrier for a new root of an existing object.
+    ///
+    /// # Safety
+    /// `header` must point to the header of a live `GcBox` of this heap.
+    pub(crate) unsafe fn root_added(&self, header: NonNull<GcHeader>) {
+        let state = unsafe { &header.as_ref().state };
+        state.inc_root();
+        if state.is_white() {
+            unsafe { self.shade(header) };
         }
     }
 
-    pub fn decrement_busy_marking(&self) {
-        self.n_busy_marking.fetch_sub(1, Ordering::AcqRel);
+    /// Root barrier for a dropped root.
+    ///
+    /// # Safety
+    /// `header` must point to the header of a `GcBox` of this heap that is
+    /// rooted by the root being dropped.
+    pub(crate) unsafe fn root_dropped(&self, header: NonNull<GcHeader>) {
+        // After the decrement, the object may be freed by a concurrent sweep;
+        // `shade` only touches it again while marking is still in progress.
+        let prev = unsafe { header.as_ref() }.state.dec_root();
+        if prev == 1 {
+            // The last root is gone while marking: keep the object (and what
+            // it references) alive for this cycle.
+            unsafe { self.shade(header) };
+        }
     }
 
     /// Try to transition to marking phase
@@ -403,15 +471,24 @@ impl Heap {
             .compare_exchange(
                 GcPhase::Idle as u8,
                 GcPhase::Marking as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_ok()
     }
 
-    /// Transition to sweeping phase
-    fn start_sweeping(&self) {
-        self.phase.store(GcPhase::Sweeping as u8, Ordering::Release);
+    /// Try to terminate marking (Marking -> Sweeping)
+    ///
+    /// Succeeds only if no marking work is left anywhere. Must be called by the
+    /// collector after merging its own tracer's work.
+    fn try_finish_marking(&self) -> bool {
+        let queue = self.gray_queue.lock();
+        if queue.items.is_empty() && queue.holders == 0 {
+            self.phase.store(GcPhase::Sweeping as u8, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     /// Transition back to idle phase
@@ -431,9 +508,26 @@ impl Heap {
             self.do_mark_roots(&mut tracer);
 
             // Concurrent marking
-            self.do_mark_work_full(&mut tracer);
+            self.finish_marking(&mut tracer);
         }
         true
+    }
+
+    /// Starts marking and marks until the gray queue is empty, but keeps the
+    /// marking phase active (so barriers stay enabled).
+    #[cfg(test)]
+    pub(crate) fn test_mark_without_finishing(&self) {
+        assert!(self.try_start_marking());
+        let mut tracer = Tracer::new();
+        self.do_mark_roots(&mut tracer);
+        while self.do_mark_with_tracer(&mut tracer, usize::MAX) > 0 {}
+    }
+
+    /// Completes the cycle started by `test_mark_without_finishing`.
+    #[cfg(test)]
+    pub(crate) fn test_finish_cycle(&self) -> usize {
+        self.finish_marking(&mut Tracer::new());
+        self.sweep_and_finish()
     }
 
     pub(crate) fn sweep_and_finish(&self) -> usize {
@@ -443,18 +537,10 @@ impl Heap {
         live_bytes
     }
 
-    /// Steal work from the shared gray queue into a tracer
-    ///
-    /// Returns true if work was stolen, false if queue is empty
-    fn steal_work(&self, tracer: &mut Tracer, max_items: usize) -> bool {
-        let mut gray_queue = self.gray_queue.lock();
-        tracer.steal_from(max_items, &mut gray_queue.0)
-    }
-
     /// Merge tracer's local work back to the shared gray queue
-    pub(crate) fn merge_work(&self, tracer: &mut Tracer) {
-        let mut gray_queue = self.gray_queue.lock();
-        tracer.append_to(&mut gray_queue.0);
+    fn merge_work(&self, tracer: &mut Tracer) {
+        let mut queue = self.gray_queue.lock();
+        tracer.append_to(&mut queue.items);
     }
 
     /// Process marking work using a tracer
@@ -462,6 +548,7 @@ impl Heap {
     /// Steals work, processes it locally, then merges new work back
     fn do_mark_with_tracer(&self, tracer: &mut Tracer, work_budget: usize) -> usize {
         let mut work_done = 0;
+        let mut holding = false;
 
         while work_done < work_budget {
             // Try to get work from tracer's local queue first
@@ -470,9 +557,14 @@ impl Heap {
             } else {
                 // Local queue empty, try to steal from shared queue
                 const BATCH_SIZE: usize = 8;
-                if !self.steal_work(tracer, BATCH_SIZE) {
+                let mut queue = self.gray_queue.lock();
+                if !tracer.steal_from(BATCH_SIZE, &mut queue.items) {
                     // No work available anywhere
                     break;
+                }
+                if !holding {
+                    queue.holders += 1;
+                    holding = true;
                 }
                 continue;
             };
@@ -482,14 +574,18 @@ impl Heap {
             unsafe {
                 (header.vtable.trace)(ptr, tracer);
             }
-            header.color.mark_black();
+            header.state.mark_black();
 
             work_done += 1;
         }
 
         // Merge any newly discovered work back to shared queue
-        if tracer.has_work() {
-            self.merge_work(tracer);
+        if tracer.has_work() || holding {
+            let mut queue = self.gray_queue.lock();
+            tracer.append_to(&mut queue.items);
+            if holding {
+                queue.holders -= 1;
+            }
         }
 
         work_done
@@ -497,40 +593,30 @@ impl Heap {
 
     /// Perform a bounded amount of incremental marking work
     ///
-    /// Returns true if marking is complete, false if more work remains
+    /// Returns true if no work was found
     fn do_mark_incremental(&self, work_budget: usize) -> bool {
         let mut tracer = Tracer::new();
         let work_done = self.do_mark_with_tracer(&mut tracer, work_budget);
-
-        // If we did no work, marking is complete
         work_done == 0
     }
 
-    fn yield_once_if_marking_busy(&self) -> bool {
-        if self.n_busy_marking.load(Ordering::Acquire) > 0 {
-            std::thread::yield_now();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn do_mark_work_full(&self, tracer: &mut Tracer) {
-        // Process until all work is complete
+    /// Mark until marking terminates
+    fn finish_marking(&self, tracer: &mut Tracer) {
         while self.do_mark_with_tracer(tracer, self.options.incremental_work_budget) > 0
-            || self.yield_once_if_marking_busy()
+            || !self.try_finish_marking()
         {
-            // Keep going until no more work
+            // Other tracers (mutator assists) may still hold work
+            std::thread::yield_now();
         }
     }
 
     fn do_mark_roots(&self, tracer: &mut Tracer) {
         // Walk the linked list to find roots
-        let mut current_ptr = self.head.load(Ordering::Acquire);
+        let mut current_ptr = self.head.load(Ordering::SeqCst);
         while let Some(current) = NonNull::new(current_ptr) {
             let header: &GcHeader = unsafe { current.as_ref() };
             let next_ptr: *mut GcHeader = header.next.load(Ordering::Acquire);
-            if header.is_root() {
+            if header.state.is_root() {
                 unsafe { tracer.mark_header(current) };
             }
             current_ptr = next_ptr;
@@ -541,8 +627,6 @@ impl Heap {
     }
 
     fn do_sweep(&self) -> usize {
-        self.start_sweeping();
-
         let mut bytes_freed = 0;
         let mut num_freed = 0;
 
@@ -591,7 +675,7 @@ impl Heap {
                 // keeping same prev
             } else {
                 // Reset color for next cycle
-                header.color.reset_white();
+                header.state.reset_white();
 
                 // Move both forward
                 prev_next = &header.next;
@@ -669,21 +753,18 @@ fn background_gc_thread(heap: Weak<Heap>, interval: Duration, c: StopCondition) 
                     // cycle would leave gray/black objects and stale entries
                     // in the gray queue that a later cycle could trace after
                     // they were freed.
-                    heap.do_mark_work_full(&mut tracer);
+                    heap.finish_marking(&mut tracer);
                     stopped = true;
                     break;
                 }
 
-                let marking_complete =
-                    heap.do_mark_incremental(heap.options.incremental_work_budget);
-                if marking_complete {
-                    if !heap.yield_once_if_marking_busy() {
-                        break;
-                    }
-                } else {
-                    // Yield to allow mutators to make progress
-                    std::thread::yield_now();
+                let work_done =
+                    heap.do_mark_with_tracer(&mut tracer, heap.options.incremental_work_budget);
+                if work_done == 0 && heap.try_finish_marking() {
+                    break;
                 }
+                // Yield to allow mutators to make progress
+                std::thread::yield_now();
             }
 
             // Sweeping phase and finish
@@ -698,6 +779,27 @@ fn background_gc_thread(heap: Weak<Heap>, interval: Duration, c: StopCondition) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objects_rooted_or_allocated_during_marking_are_shaded() {
+        let heap = Heap::off();
+        let unrooted = heap.allocate(1).as_ptr();
+        assert!(heap.try_start_marking());
+        heap.do_mark_roots(&mut Tracer::new());
+
+        let header = unsafe { unrooted.header_nonnull().as_ref() };
+        assert!(header.state.is_white());
+        let rooted = unsafe { unrooted.root_in(&heap) };
+        assert!(!header.state.is_white(), "root() during marking must shade");
+
+        let fresh = heap.allocate(2);
+        let fresh_header = unsafe { fresh.as_ptr().header_nonnull().as_ref() };
+        assert!(!fresh_header.state.is_white(), "allocation during marking must shade");
+
+        drop(rooted);
+        heap.test_finish_cycle();
+        assert_eq!(*fresh, 2);
+    }
 
     #[test]
     fn stopping_background_gc_completes_cycle() {
@@ -720,7 +822,7 @@ mod tests {
             std::thread::sleep(Duration::from_micros(1000 + 100 * round));
             heap.stop_background_collection();
             assert_eq!(GcPhase::from(heap.phase.load(Ordering::Acquire)), GcPhase::Idle);
-            assert!(heap.gray_queue.lock().0.is_empty(), "stale gray queue entries");
+            assert!(heap.gray_queue.lock().items.is_empty(), "stale gray queue entries");
         }
         for (i, r) in roots.iter().enumerate() {
             assert_eq!(r[0], i);

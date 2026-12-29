@@ -3,10 +3,8 @@
 //! This module provides thread-local GC context management via `GcContext`.
 //! Each thread has its own heap, accessed through a RAII guard.
 
-use crate::Tracer;
 use crate::heap::{GcOptions, Heap};
 use crate::trace::Trace;
-use core::cell::RefCell;
 use core::ptr::NonNull;
 use std::cell::Cell;
 use std::ops::Deref;
@@ -51,7 +49,6 @@ pub(crate) fn with_current_context(f: impl FnOnce(&GcContextInner)) -> bool {
 
 pub(crate) struct GcContextInner {
     pub heap: Arc<Heap>,
-    pub local_gray: RefCell<Tracer>,
     _marker: std::marker::PhantomData<*const ()>, // Makes GcContext !Send + !Sync
 }
 
@@ -136,7 +133,6 @@ impl GcContext {
     pub fn with_heap(heap: Arc<Heap>) -> Self {
         Self::make_current(Box::pin(GcContextInner {
             heap,
-            local_gray: RefCell::new(Tracer::new()),
             _marker: std::marker::PhantomData,
         }))
     }
@@ -148,6 +144,9 @@ impl GcContext {
     }
 
     /// Allocate an object on the GC heap
+    ///
+    /// `T` must be `Send`, because unreachable objects are dropped by
+    /// whichever thread sweeps the heap (e.g. the background collector).
     ///
     /// Returns a `GcRoot` that keeps the object alive. The object is allocated
     /// in rooted state (root_count = 1). When all roots are dropped, it becomes
@@ -163,7 +162,14 @@ impl GcContext {
     /// let text = ctx.allocate("Hello");
     /// assert_eq!(*number, 42);
     /// ```
-    pub fn allocate<T: Trace + 'static>(&self, data: T) -> crate::GcRoot<T> {
+    ///
+    /// Values that are not `Send` cannot be allocated:
+    ///
+    /// ```compile_fail,E0277
+    /// let ctx = abfall::GcContext::new();
+    /// let rc = ctx.allocate(std::rc::Rc::new(1));
+    /// ```
+    pub fn allocate<T: Trace + Send + 'static>(&self, data: T) -> crate::GcRoot<'_, T> {
         self.heap().allocate(data)
     }
 
